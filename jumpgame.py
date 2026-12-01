@@ -35,11 +35,15 @@ import json
 import math
 import os
 import random
+import socket
 import sys
+import time
 
 # ================================================================ constants
 W, H = 960, 540
 FPS = 60
+STRESS_ADDRESS = ("127.0.0.1", 5005)
+STRESS_TIMEOUT = 1.0  # seconds since the last valid update
 GROUND_Y = 400
 PPM = 20                      # pixels per metre
 CHARGE_FRAMES = 66            # frames to reach full power (~1.1 s)
@@ -1626,6 +1630,48 @@ def fmt_time(sec):
     return "%d:%04.1f" % (int(sec) // 60, sec % 60)
 
 
+class StressReceiver:
+    def __init__(self, sock):
+        self.sock = sock
+        self.last_received = None
+        self.stress = None
+        self.calibrating = False
+
+    def poll(self):
+        # Limit the work per frame even if packets arrive faster than we can read.
+        for _ in range(64):
+            try:
+                packet = self.sock.recv(4096)
+            except BlockingIOError:
+                break
+            try:
+                message = json.loads(packet)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(message, dict) or "stress" not in message:
+                continue
+            stress = message["stress"]
+            calibrating = message.get("calibrating")
+            if type(calibrating) is not bool:
+                continue
+            if stress is not None and (type(stress) not in (int, float) or not 0 <= stress <= 1):
+                continue
+            self.stress = stress
+            self.calibrating = calibrating
+            self.last_received = time.monotonic()
+
+    def label(self):
+        if self.last_received is None:
+            return "Stress: waiting for data"
+        if time.monotonic() - self.last_received >= STRESS_TIMEOUT:
+            return "Stress: signal lost"
+        if self.calibrating:
+            return "Stress: calibrating"
+        if self.stress is None:
+            return "Stress: unavailable"
+        return f"Stress: {self.stress:.2f}"
+
+
 # ---------------------------------------------------------------- game
 class Game:
     def __init__(self, screen):
@@ -3209,12 +3255,18 @@ class Game:
             self.draw_buttons()
 
     # ================================================== loop
-    def run(self):
+    def run(self, stress_receiver):
         while True:
             for e in pygame.event.get():
                 self.handle_event(e)
             self.update()
             self.draw()
+            if stress_receiver is None:
+                label = "Stress: UDP unavailable"
+            else:
+                stress_receiver.poll()
+                label = stress_receiver.label()
+            self.shadow_text(label, self.font_small, (W - 20, 80), anchor="topright")
             pygame.display.flip()
             self.clock.tick(FPS)
 
@@ -3223,7 +3275,16 @@ def main():
     pygame.init()
     screen = pygame.display.set_mode((W, H))
     pygame.display.set_caption("Leap Runner")
-    Game(screen).run()
+    game = Game(screen)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind(STRESS_ADDRESS)
+        except OSError as error:
+            print(f"Could not listen for stress data on {STRESS_ADDRESS}: {error}", file=sys.stderr)
+            game.run(None)
+        else:
+            sock.setblocking(False)
+            game.run(StressReceiver(sock))
 
 
 if __name__ == "__main__":
